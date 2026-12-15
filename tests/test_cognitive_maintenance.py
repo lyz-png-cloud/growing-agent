@@ -1,5 +1,5 @@
 """Synthetic unresolved maintenance transitions; no original instance or API."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -101,25 +101,90 @@ class CognitiveMaintenanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan()
 
+    def _after_verification(self, intervene):
+        # Run real validation first, including closing its read-only connection.
+        # Windows may expand a short TEMP path when applying the plan.
+        def verify(database, **kwargs):
+            verified = plan_deferral(database, **kwargs)
+            self.assertTrue(Path(database).samefile(self.db))
+            intervene()
+            return verified
+        return mock.patch('cognitive_maintenance.plan_deferral', side_effect=verify)
+
     def test_writer_between_plan_verification_and_transaction_is_detected(self):
-        import cognitive_maintenance as maintenance
+        self.db = self.root / '..' / self.root.name / self.db.name
         plan = self.plan()
-        real_connect = sqlite3.connect
-        def intervening_writer(database, *args, **kwargs):
-            # Simulate a separate writer precisely after read-only validation
-            # but before the guarded append obtains BEGIN IMMEDIATE.
-            if Path(database) == self.db and not kwargs.get('uri'):
-                with closing(real_connect(self.db)) as writer:
-                    writer.execute('CREATE TABLE unrelated_concurrent_record(value TEXT)')
-                    writer.execute("INSERT INTO unrelated_concurrent_record VALUES('owned concurrent event')")
-                    writer.commit()
-            return real_connect(database, *args, **kwargs)
-        with mock.patch.object(maintenance.sqlite3, 'connect', side_effect=intervening_writer):
+
+        def intervening_writer():
+            with closing(sqlite3.connect(self.db)) as writer:
+                writer.execute('CREATE TABLE unrelated_concurrent_record(value TEXT)')
+                writer.execute("INSERT INTO unrelated_concurrent_record VALUES('owned concurrent event')")
+                writer.commit()
+            self.assertNotEqual(file_sha(self.db), plan['expected_database_sha256'])
+
+        with self._after_verification(intervening_writer) as verified:
             with self.assertRaisesRegex(ValueError, 'before the guarded'):
                 apply_deferral(self.db, plan)
-        with closing(real_connect(self.db)) as connection:
+        verified.assert_called_once()
+        with closing(sqlite3.connect(self.db)) as connection:
             self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (TABLE,)).fetchone())
             self.assertEqual(connection.execute('SELECT count(*) FROM unrelated_concurrent_record').fetchone()[0], 1)
+
+    def test_plan_snapshots_the_inspected_request(self):
+        plan = self.plan()
+        self.proof['request_id'] = 'unrelated-later-request'
+        self.assertEqual(plan['original_request']['request_id'], 'owned-offline-old-judge')
+
+    def test_evidence_replaced_after_verification_refuses_append(self):
+        plan = self.plan()
+        with self._after_verification(lambda: self.evidence.write_text('new proof', encoding='utf-8')):
+            with self.assertRaisesRegex(ValueError, 'evidence differs'):
+                apply_deferral(self.db, plan)
+        self.assertEqual(file_sha(self.db), plan['expected_database_sha256'])
+
+    def test_wal_only_commit_after_verification_refuses_append(self):
+        with closing(sqlite3.connect(self.db)) as setup:
+            self.assertEqual(setup.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+        plan = self.plan()
+        # The last read/write connection closes the empty WAL left by the reader.
+        with closing(sqlite3.connect(self.db)) as checkpoint:
+            checkpoint.execute('SELECT count(*) FROM messages').fetchone()
+
+        with ExitStack() as connections:
+            def commit_to_wal():
+                writer = connections.enter_context(closing(sqlite3.connect(self.db)))
+                writer.execute('PRAGMA wal_autocheckpoint=0')
+                writer.execute("UPDATE messages SET content='changed' WHERE id=1")
+                writer.commit()
+                self.assertEqual(file_sha(self.db), plan['expected_database_sha256'])
+
+            with self._after_verification(commit_to_wal) as verified:
+                with self.assertRaisesRegex(ValueError, 'sidecar'):
+                    apply_deferral(self.db, plan)
+            verified.assert_called_once()
+            with closing(sqlite3.connect(self.db)) as reader:
+                self.assertIsNone(reader.execute("SELECT 1 FROM sqlite_master WHERE name=?", (TABLE,)).fetchone())
+                self.assertEqual(reader.execute('SELECT content FROM messages WHERE id=1').fetchone()[0], 'changed')
+
+    def test_deferral_blocks_a_previously_selected_reflection(self):
+        with GrowthStore(self.db) as growth:
+            pending = growth.list_pending_turns()
+            apply_deferral(self.db, self.plan())
+            result = dict(kind='metacognitive', facts=[], inferences=[], uncertainties=[], proposals=[])
+            with self.assertRaisesRegex(ValueError, 'deferred'):
+                growth.apply_reflection(pending, result, 'fixture', 'stale-batch')
+            for table in ('growth_processed_messages', 'growth_reflections'):
+                self.assertEqual(growth._connection.execute('SELECT count(*) FROM '+table).fetchone()[0], 0)
+            self.assertEqual([m['id'] for m in growth.list_pending_turns()], [3, 4])
+
+    def test_deferral_blocks_stale_oversize_skip(self):
+        with GrowthStore(self.db) as growth:
+            pending = growth._pending_turns()
+            apply_deferral(self.db, self.plan())
+            with mock.patch.object(growth, '_pending_turns', return_value=pending):
+                growth.list_pending_turns(max_chars=1)
+            rows = growth._connection.execute('SELECT message_id FROM growth_processed_messages ORDER BY message_id')
+            self.assertEqual([r[0] for r in rows], [3, 4])
 
 
 if __name__ == '__main__':

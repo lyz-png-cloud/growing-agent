@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from cognitive_maintenance import deferred_message_ids
 from diagnostic_events import emit_diagnostic, failure_metadata
 from memory_store import DELETED_MESSAGE, _message_hash, _whole_turn_message_ids
 from memory_text import normalize, terms
@@ -456,7 +457,6 @@ class GrowthStore:
         excluded = self._blocked_messages()
         # Engineering deferrals preserve unresolved candidates and the absence
         # of a semantic verdict; they only prevent automatic repeated evaluation.
-        from cognitive_maintenance import deferred_message_ids
         excluded = excluded | deferred_message_ids(self._connection)
         from research.growth_causality.unified_life_provenance import conversation_maintenance_excluded_ids
         excluded = excluded | conversation_maintenance_excluded_ids(self._connection)
@@ -478,7 +478,12 @@ class GrowthStore:
         for turn in self._pending_turns():
             if turn["char_count"] > max_chars:
                 with self._connection:
-                    for message_id in (turn["user_id"], turn["assistant_id"]):
+                    if not self._connection.in_transaction:
+                        self._connection.execute("BEGIN IMMEDIATE")
+                    pair = (turn["user_id"], turn["assistant_id"])
+                    if deferred_message_ids(self._connection).intersection(pair):
+                        continue
+                    for message_id in pair:
                         row = dict(self._connection.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone())
                         self._connection.execute("INSERT INTO growth_processed_messages VALUES(?,?,'skipped',NULL,?)", (message_id, _message_hash(row), _now()))
                 continue
@@ -814,6 +819,9 @@ class GrowthStore:
                 return outcome
             if not messages or len(messages) % 2 or len(messages) > 16:
                 raise ValueError("反思需要有界的完整对话轮。")
+            # Selection precedes model work. A deferral may have committed since.
+            if deferred_message_ids(self._connection).intersection(m["id"] for m in messages):
+                raise ValueError("Reflection batch contains a deferred turn")
             lookup, blocked = {}, self._blocked_messages()
             for index, original in enumerate(messages):
                 stored = self._connection.execute("SELECT * FROM messages WHERE id=?", (original["id"],)).fetchone()

@@ -1,0 +1,3 @@
+# For chat and the full test suite. The demo uses only the standard library.
+openai==3.28.0
+python-dotenv==1.2.4
